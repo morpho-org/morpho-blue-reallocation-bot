@@ -40,11 +40,6 @@
   "engines": {
     "node": ">=18.14"
   },
-  "pnpm": {
-    "overrides": {
-      "viem": "2.23.2"
-    }
-  },
   "workspaces": [
     "apps/*"
   ],
